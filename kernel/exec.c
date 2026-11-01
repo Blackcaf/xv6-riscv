@@ -35,6 +35,9 @@ kexec(char *path, char **argv)
   struct proghdr ph;
   pagetable_t pagetable = 0, oldpagetable;
   struct proc *p = myproc();
+  char shebang[128];
+  char *interp, *arg, *newargv[MAXARG];
+  int n, j;
 
   begin_op();
 
@@ -45,11 +48,89 @@ kexec(char *path, char **argv)
   }
   ilock(ip);
 
-  // Read the ELF header.
+  // Check whether the file is a script with a shebang.
+  n = readi(ip, 0, (uint64)shebang, 0, sizeof(shebang) - 1);
+  if (n < 0)
+    goto bad;
+  shebang[n] = '\0';
+
+  if (n >= 2 && shebang[0] == '#' && shebang[1] == '!') {
+    char *end = shebang + n;
+    char *p = shebang + 2;
+
+    // Reject a shebang line that does not fit into the buffer.
+    if (n == sizeof(shebang) - 1) {
+      int line_end = 0;
+      while (line_end < n && shebang[line_end] != '\n' &&
+             shebang[line_end] != '\r')
+        line_end++;
+      if (line_end == n)
+        goto bad;
+    }
+
+    while (p < end && (*p == ' ' || *p == '\t'))
+      p++;
+
+    interp = p;
+    while (p < end && *p != ' ' && *p != '\t' &&
+           *p != '\n' && *p != '\r')
+      p++;
+
+    if (p == interp)
+      goto bad;
+
+    if (p < end)
+      *p++ = '\0';
+
+    while (p < end && (*p == ' ' || *p == '\t'))
+      p++;
+
+    arg = 0;
+    if (p < end && *p != '\n' && *p != '\r') {
+      arg = p;
+      while (p < end && *p != '\n' && *p != '\r')
+        p++;
+
+      while (p > arg && (p[-1] == ' ' || p[-1] == '\t'))
+        p--;
+
+      *p = '\0';
+    }
+
+    // Build interpreter arguments:
+    // interpreter [optional-arg] script-path original-arguments...
+    j = 0;
+    newargv[j++] = interp;
+
+    if (arg != 0) {
+      if (j >= MAXARG - 1)
+        goto bad;
+      newargv[j++] = arg;
+    }
+
+    if (j >= MAXARG - 1)
+      goto bad;
+    newargv[j++] = path;
+
+    for (i = 1; argv[i] != 0; i++) {
+      if (j >= MAXARG - 1)
+        goto bad;
+      newargv[j++] = argv[i];
+    }
+    newargv[j] = 0;
+
+    // Release the script inode before executing the interpreter.
+    iunlockput(ip);
+    end_op();
+    ip = 0;
+
+    return kexec(interp, newargv);
+  }
+
+    // Read and validate the ELF header.
   if (readi(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf))
     goto bad;
 
-  // Is this really an ELF file?
   if (elf.magic != ELF_MAGIC)
     goto bad;
 
