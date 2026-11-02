@@ -90,6 +90,7 @@ class QEMU(object):
     def error(self, *regexps):
         print("FAIL: match failed", regexps)
         self.save_output()
+        print(self.output)
         self.stop()
         sys.exit(1)
 
