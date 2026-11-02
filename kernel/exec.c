@@ -72,8 +72,7 @@ kexec(char *path, char **argv)
       p++;
 
     interp = p;
-    while (p < end && *p != ' ' && *p != '\t' &&
-           *p != '\n' && *p != '\r')
+    while (p < end && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
       p++;
 
     if (p == interp)
@@ -127,7 +126,7 @@ kexec(char *path, char **argv)
     return kexec(interp, newargv);
   }
 
-    // Read and validate the ELF header.
+  // Read and validate the ELF header.
   if (readi(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf))
     goto bad;
 
