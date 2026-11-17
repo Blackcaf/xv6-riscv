@@ -740,6 +740,166 @@ exectest(char *s)
   }
 }
 
+static int
+sb_writefile(char *name, char *data, int len)
+{
+  int fd;
+
+  unlink(name);
+  fd = open(name, O_CREATE | O_WRONLY);
+  if (fd < 0)
+    return -1;
+  if (write(fd, data, len) != len) {
+    close(fd);
+    return -1;
+  }
+  close(fd);
+  return 0;
+}
+
+static int
+sb_expect(char *name, char **argv, char *expected)
+{
+  int fd, pid, status, n, expected_len;
+  char output[256];
+
+  expected_len = strlen(expected);
+  unlink("sbout");
+  pid = fork();
+  if (pid < 0)
+    return -1;
+  if (pid == 0) {
+    close(1);
+    fd = open("sbout", O_CREATE | O_WRONLY);
+    if (fd != 1 || exec(name, argv) < 0)
+      exit(1);
+    exit(1);
+  }
+  if (wait(&status) != pid || status != 0)
+    return -1;
+  fd = open("sbout", O_RDONLY);
+  if (fd < 0)
+    return -1;
+  n = read(fd, output, sizeof(output));
+  close(fd);
+  if (n != expected_len || memcmp(output, expected, n) != 0)
+    return -1;
+  return 0;
+}
+
+static int
+sb_reject(char *name, char **argv)
+{
+  int pid, status;
+
+  pid = fork();
+  if (pid < 0)
+    return -1;
+  if (pid == 0) {
+    if (exec(name, argv) < 0)
+      exit(0);
+    exit(1);
+  }
+  if (wait(&status) != pid || status != 0)
+    return -1;
+  return 0;
+}
+
+static void
+sb_case(char *name, int result)
+{
+  if (result < 0) {
+    printf("test shebangtest: %s FAILED\n", name);
+    exit(1);
+  }
+  printf("test shebangtest: %s OK\n", name);
+}
+
+void
+shebangtest(char *s)
+{
+  char *a1[] = {"s1", "a", "b", 0};
+  char *a2[] = {"different-argv0", "x", 0};
+  char *a3[] = {"s3", 0};
+  char *a4[] = {"s4", 0};
+  char *a5[] = {"s5", 0};
+  char *a6[] = {"s6a", "q", 0};
+  char *a7[] = {"s7a", "x", 0};
+  char *a8[] = {"s8a", 0};
+  char *a9[] = {"s9", 0};
+  char *bad[] = {"bad", 0};
+  char *plain[] = {"plain", 0};
+
+  if (sb_writefile("s1", "#!/shebanginterp\n", 17) < 0 ||
+      sb_writefile("s2", "#!/shebanginterp X\n", 19) < 0 ||
+      sb_writefile("s3", "#!  /shebanginterp   one  two \t\n", 32) < 0 ||
+      sb_writefile("s4", "#!/shebanginterp CR\r\n", 21) < 0 ||
+      sb_writefile("s5", "#!/shebanginterp N", 18) < 0 ||
+      sb_writefile("s6a", "#!s6b\n", 6) < 0 ||
+      sb_writefile("s6b", "#!/shebanginterp deep\n", 22) < 0 ||
+      sb_writefile("s7a", "#!s7b\n", 6) < 0 ||
+      sb_writefile("s7b", "#!s7c\n", 6) < 0 ||
+      sb_writefile("s7c", "#!s7d\n", 6) < 0 ||
+      sb_writefile("s7d", "#!/shebanginterp final\n", 23) < 0 ||
+      sb_writefile("s8a", "#!s8b\n", 6) < 0 ||
+      sb_writefile("s8b", "#!s8c\n", 6) < 0 ||
+      sb_writefile("s8c", "#!s8d\n", 6) < 0 ||
+      sb_writefile("s8d", "#!s8e\n", 6) < 0 ||
+      sb_writefile("s8e", "#!/shebanginterp\n", 17) < 0 ||
+      sb_writefile("s9", "#!s9\n", 5) < 0 ||
+      sb_writefile("bad", "#!\n", 3) < 0 ||
+      sb_writefile("missint", "#!/missing\n", 11) < 0 ||
+      sb_writefile("plain", "ordinary text\n", 14) < 0) {
+    printf("%s: could not create test files\n", s);
+    exit(1);
+  }
+
+  if (sb_expect("s1", a1, "[s1][a][b]\n") < 0) {
+    printf("basic: FAILED\n");
+    exit(1);
+  }
+  printf("basic: OK\n");
+  sb_case("argv_and_optional_arg", sb_expect("s2", a2, "[X][s2][x]\n"));
+  sb_case("whitespace_and_single_optional_arg",
+          sb_expect("s3", a3, "[one  two][s3]\n"));
+  sb_case("crlf", sb_expect("s4", a4, "[CR][s4]\n"));
+  sb_case("no_final_newline", sb_expect("s5", a5, "[N][s5]\n"));
+  sb_case("nested_scripts", sb_expect("s6a", a6, "[deep][s6b][s6a][q]\n"));
+  sb_case("four_script_levels",
+          sb_expect("s7a", a7, "[final][s7d][s7c][s7b][s7a][x]\n"));
+  sb_case("depth_limit", sb_reject("s8a", a8));
+  sb_case("self_loop", sb_reject("s9", a9));
+  if (sb_reject("bad", bad) < 0 || sb_reject("missint", bad) < 0 ||
+      sb_reject("plain", plain) < 0) {
+    printf("test shebangtest: invalid_inputs FAILED\n");
+    exit(1);
+  }
+  printf("test shebangtest: invalid_inputs OK\n");
+
+  unlink("sbout");
+  unlink("s1");
+  unlink("s2");
+  unlink("s3");
+  unlink("s4");
+  unlink("s5");
+  unlink("s6a");
+  unlink("s6b");
+  unlink("s7a");
+  unlink("s7b");
+  unlink("s7c");
+  unlink("s7d");
+  unlink("s8a");
+  unlink("s8b");
+  unlink("s8c");
+  unlink("s8d");
+  unlink("s8e");
+  unlink("s9");
+  unlink("bad");
+  unlink("missint");
+  unlink("plain");
+  exit(0);
+}
+
 // simple fork and pipe read/write
 
 void
@@ -2956,6 +3116,7 @@ struct test {
   {createtest, "createtest"},
   {dirtest, "dirtest"},
   {exectest, "exectest"},
+  {shebangtest, "shebangtest"},
   {pipe1, "pipe1"},
   {killstatus, "killstatus"},
   {preempt, "preempt"},

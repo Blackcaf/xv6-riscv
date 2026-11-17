@@ -9,6 +9,59 @@
 
 static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
 
+#define SHEBANG_MAXLINE  MAXPATH
+#define SHEBANG_MAXDEPTH 4
+
+// One page stores two alternating argv arrays and all strings created while
+// resolving a chain of script interpreters.
+struct shebang_buf {
+  char *argv[2][MAXARG];
+  char strings[PGSIZE - 2 * MAXARG * sizeof(char *)];
+};
+
+static char *
+shebang_copy(struct shebang_buf *sb, int *used, char *src, int len)
+{
+  if (*used + len + 1 > sizeof(sb->strings))
+    return 0;
+  char *dst = sb->strings + *used;
+  memmove(dst, src, len);
+  dst[len] = '\0';
+  *used += len + 1;
+  return dst;
+}
+
+// Parse an already-read shebang line. The optional argument is kept as one
+// string, including any internal spaces.
+static int
+shebang_parse(char *line, int n, char *interp, char *arg)
+{
+  int i = 2, j;
+
+  while (i < n && (line[i] == ' ' || line[i] == '\t'))
+    i++;
+  for (j = 0; i < n && line[i] != ' ' && line[i] != '\t' && line[i] != '\n' &&
+              line[i] != '\r';
+       i++, j++)
+    interp[j] = line[i];
+  interp[j] = '\0';
+  if (j == 0)
+    return -1;
+
+  while (i < n && (line[i] == ' ' || line[i] == '\t'))
+    i++;
+  for (j = 0; i < n && line[i] != '\n' && line[i] != '\r'; i++, j++)
+    arg[j] = line[i];
+  while (j > 0 && (arg[j - 1] == ' ' || arg[j - 1] == '\t'))
+    j--;
+  arg[j] = '\0';
+
+  // A full buffer without a line ending may be a truncated interpreter line.
+  if (i == n && n == SHEBANG_MAXLINE)
+    return -1;
+  return 0;
+}
+
 // map ELF permissions to PTE permission bits.
 int
 flags2perm(int flags)
@@ -35,95 +88,67 @@ kexec(char *path, char **argv)
   struct proghdr ph;
   pagetable_t pagetable = 0, oldpagetable;
   struct proc *p = myproc();
-  char shebang[128];
-  char *interp, *arg, *newargv[MAXARG];
-  int n, j;
+  struct shebang_buf *sb = 0;
+  char line[SHEBANG_MAXLINE];
+  int depth = 0, sbused = 0;
+  int n;
 
+again:
   begin_op();
 
   // Open the executable file.
   if ((ip = namei(path)) == 0) {
     end_op();
+    if (sb)
+      kfree(sb);
     return -1;
   }
   ilock(ip);
 
   // Check whether the file is a script with a shebang.
-  n = readi(ip, 0, (uint64)shebang, 0, sizeof(shebang) - 1);
+  n = readi(ip, 0, (uint64)line, 0, sizeof(line));
   if (n < 0)
     goto bad;
-  shebang[n] = '\0';
 
-  if (n >= 2 && shebang[0] == '#' && shebang[1] == '!') {
-    char *end = shebang + n;
-    char *p = shebang + 2;
+  if (n >= 2 && line[0] == '#' && line[1] == '!') {
+    char interp[SHEBANG_MAXLINE], arg[SHEBANG_MAXLINE];
+    char **newargv;
+    char *script_path, *interp_path, *interp_arg = 0;
+    int argc = 0, k;
 
-    // Reject a shebang line that does not fit into the buffer.
-    if (n == sizeof(shebang) - 1) {
-      int line_end = 0;
-      while (line_end < n && shebang[line_end] != '\n' &&
-             shebang[line_end] != '\r')
-        line_end++;
-      if (line_end == n)
-        goto bad;
-    }
-
-    while (p < end && (*p == ' ' || *p == '\t'))
-      p++;
-
-    interp = p;
-    while (p < end && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
-      p++;
-
-    if (p == interp)
+    if (depth >= SHEBANG_MAXDEPTH || shebang_parse(line, n, interp, arg) < 0)
+      goto bad;
+    if (sb == 0 && (sb = kalloc()) == 0)
       goto bad;
 
-    if (p < end)
-      *p++ = '\0';
-
-    while (p < end && (*p == ' ' || *p == '\t'))
-      p++;
-
-    arg = 0;
-    if (p < end && *p != '\n' && *p != '\r') {
-      arg = p;
-      while (p < end && *p != '\n' && *p != '\r')
-        p++;
-
-      while (p > arg && (p[-1] == ' ' || p[-1] == '\t'))
-        p--;
-
-      *p = '\0';
-    }
-
-    // Build interpreter arguments:
-    // interpreter [optional-arg] script-path original-arguments...
-    j = 0;
-    newargv[j++] = interp;
-
-    if (arg != 0) {
-      if (j >= MAXARG - 1)
-        goto bad;
-      newargv[j++] = arg;
-    }
-
-    if (j >= MAXARG - 1)
+    newargv = sb->argv[depth % 2];
+    script_path = shebang_copy(sb, &sbused, path, strlen(path));
+    interp_path = shebang_copy(sb, &sbused, interp, strlen(interp));
+    if (arg[0])
+      interp_arg = shebang_copy(sb, &sbused, arg, strlen(arg));
+    if (script_path == 0 || interp_path == 0 || (arg[0] && interp_arg == 0))
       goto bad;
-    newargv[j++] = path;
 
-    for (i = 1; argv[i] != 0; i++) {
-      if (j >= MAXARG - 1)
+    newargv[argc++] = interp_path;
+    if (interp_arg)
+      newargv[argc++] = interp_arg;
+    newargv[argc++] = script_path;
+    for (k = 1; argv[0] && argv[k]; k++) {
+      if (argc >= MAXARG - 1)
         goto bad;
-      newargv[j++] = argv[i];
+      newargv[argc++] = argv[k];
     }
-    newargv[j] = 0;
+    newargv[argc] = 0;
 
-    // Release the script inode before executing the interpreter.
+    // Release this script before opening its interpreter.
     iunlockput(ip);
     end_op();
     ip = 0;
 
-    return kexec(interp, newargv);
+    path = interp_path;
+    argv = newargv;
+    depth++;
+    goto again;
   }
 
   // Read and validate the ELF header.
@@ -217,6 +242,9 @@ kexec(char *path, char **argv)
   p->trapframe->sp = sp;         // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);
 
+  if (sb)
+    kfree(sb);
+
   return argc; // this ends up in a0, the first argument to main(argc, argv)
 
 bad:
@@ -226,6 +254,8 @@ bad:
     iunlockput(ip);
     end_op();
   }
+  if (sb)
+    kfree(sb);
   return -1;
 }
 
