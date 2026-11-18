@@ -9,8 +9,7 @@
 
 static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
 
-#define SHEBANG_MAXLINE  MAXPATH
-#define SHEBANG_MAXDEPTH 4
+#define SHEBANG_MAXLINE MAXPATH
 
 // One page stores two alternating argv arrays and all strings created while
 // resolving a chain of script interpreters.
@@ -116,7 +115,7 @@ again:
     char *script_path, *interp_path, *interp_arg = 0;
     int argc = 0, k;
 
-    if (depth >= SHEBANG_MAXDEPTH || shebang_parse(line, n, interp, arg) < 0)
+    if (depth >= p->shebang_depth || shebang_parse(line, n, interp, arg) < 0)
       goto bad;
     if (sb == 0 && (sb = kalloc()) == 0)
       goto bad;

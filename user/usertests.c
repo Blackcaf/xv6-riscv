@@ -868,6 +868,16 @@ shebangtest(char *s)
   sb_case("four_script_levels",
           sb_expect("s7a", a7, "[final][s7d][s7c][s7b][s7a][x]\n"));
   sb_case("depth_limit", sb_reject("s8a", a8));
+  if (setshebangdepth(5) < 0) {
+    printf("test shebangtest: runtime_depth_setting FAILED\n");
+    exit(1);
+  }
+  sb_case("runtime_depth_setting",
+          sb_expect("s8a", a8, "[s8e][s8d][s8c][s8b][s8a]\n"));
+  if (setshebangdepth(SHEBANG_DEFAULT_DEPTH) < 0) {
+    printf("test shebangtest: could not restore shebang depth\n");
+    exit(1);
+  }
   sb_case("self_loop", sb_reject("s9", a9));
   if (sb_reject("bad", bad) < 0 || sb_reject("missint", bad) < 0 ||
       sb_reject("plain", plain) < 0) {

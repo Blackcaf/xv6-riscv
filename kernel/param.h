@@ -12,3 +12,5 @@
 #define FSSIZE      2000              // size of file system in blocks
 #define MAXPATH     128               // maximum file path name
 #define USERSTACK   1                 // user stack pages
+#define SHEBANG_DEFAULT_DEPTH 4       // default nested script limit
+#define SHEBANG_MAX_DEPTH     8       // hard limit for one-page exec state

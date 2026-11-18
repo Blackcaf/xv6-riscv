@@ -3,6 +3,7 @@
 #include "kernel/types.h"
 #include "user/user.h"
 #include "kernel/fcntl.h"
+#include "kernel/param.h"
 
 // Parsed command representation
 #define EXEC  1
@@ -142,6 +143,47 @@ getcmd(char *buf, int nbuf)
   return 0;
 }
 
+// Handle the shell builtin that configures the per-process shebang limit.
+// Returns 1 when cmd was handled and 0 when it is an ordinary command.
+int
+shebangdepthcmd(char *cmd)
+{
+  char *p = cmd;
+  char *name = "shebangdepth";
+  int i;
+  int depth = 0, digits = 0;
+
+  for (i = 0; i < 12; i++)
+    if (p[i] != name[i])
+      return 0;
+  if (p[12] != ' ' && p[12] != '\t' && p[12] != '\n' && p[12] != 0)
+    return 0;
+  p += 12;
+  while (*p == ' ' || *p == '\t')
+    p++;
+  if (*p == '\n' || *p == 0) {
+    printf("shebang depth: %d (range 0-%d)\n", getshebangdepth(),
+           SHEBANG_MAX_DEPTH);
+    return 1;
+  }
+  while (*p >= '0' && *p <= '9') {
+    digits = 1;
+    if (depth > SHEBANG_MAX_DEPTH)
+      depth = SHEBANG_MAX_DEPTH + 1;
+    else
+      depth = depth * 10 + (*p - '0');
+    p++;
+  }
+  while (*p == ' ' || *p == '\t')
+    p++;
+  if (!digits || (*p != '\n' && *p != 0) || setshebangdepth(depth) < 0) {
+    fprintf(2, "usage: shebangdepth 0-%d\n", SHEBANG_MAX_DEPTH);
+    return 1;
+  }
+  printf("shebang depth set to %d\n", depth);
+  return 1;
+}
+
 int
 main(void)
 {
@@ -163,7 +205,9 @@ main(void)
       cmd++;
     if (*cmd == '\n') // is a blank command
       continue;
-    if (cmd[0] == 'c' && cmd[1] == 'd' && cmd[2] == ' ') {
+    if (shebangdepthcmd(cmd)) {
+      // This setting belongs to the shell process and is inherited by forks.
+    } else if (cmd[0] == 'c' && cmd[1] == 'd' && cmd[2] == ' ') {
       // Chdir must be called by the parent, not the child.
       cmd[strlen(cmd) - 1] = 0; // chop \n
       if (chdir(cmd + 3) < 0)

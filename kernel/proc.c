@@ -124,6 +124,7 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->shebang_depth = SHEBANG_DEFAULT_DEPTH;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -274,6 +275,7 @@ kfork(void)
     return -1;
   }
   np->sz = p->sz;
+  np->shebang_depth = p->shebang_depth;
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);

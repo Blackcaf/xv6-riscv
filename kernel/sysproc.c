@@ -110,3 +110,21 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+uint64
+sys_getshebangdepth(void)
+{
+  return myproc()->shebang_depth;
+}
+
+uint64
+sys_setshebangdepth(void)
+{
+  int depth;
+
+  argint(0, &depth);
+  if (depth < 0 || depth > SHEBANG_MAX_DEPTH)
+    return -1;
+  myproc()->shebang_depth = depth;
+  return 0;
+}
