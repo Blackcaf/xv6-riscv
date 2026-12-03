@@ -21,13 +21,21 @@ struct run {
 struct {
   struct spinlock lock;
   struct run *freelist;
+  struct run *sfreelist; // список больших страниц
 } kmem;
+
+// Верхние 8 МиБ памяти отдаём под четыре большие страницы.
+#define SUPERSTART (PHYSTOP - 4 * SUPERPGSIZE)
 
 void
 kinit()
 {
+  uint64 pa;
+
   initlock(&kmem.lock, "kmem");
-  freerange(end, (void *)PHYSTOP);
+  freerange(end, (void *)SUPERSTART);
+  for (pa = SUPERSTART; pa < PHYSTOP; pa += SUPERPGSIZE)
+    superfree((void *)pa);
 }
 
 void
@@ -48,7 +56,8 @@ kfree(void *pa)
 {
   struct run *r;
 
-  if (((uint64)pa % PGSIZE) != 0 || (char *)pa < end || (uint64)pa >= PHYSTOP)
+  if (((uint64)pa % PGSIZE) != 0 || (char *)pa < end ||
+      (uint64)pa >= SUPERSTART)
     panic("kfree");
 
   // Fill with junk to catch dangling refs.
@@ -78,5 +87,41 @@ kalloc(void)
 
   if (r)
     memset((char *)r, 5, PGSIZE); // fill with junk
+  return (void *)r;
+}
+
+// Освобождает большую страницу.
+void
+superfree(void *pa)
+{
+  struct run *r;
+
+  if ((uint64)pa % SUPERPGSIZE || (uint64)pa < SUPERSTART ||
+      (uint64)pa >= PHYSTOP)
+    panic("superfree");
+
+  memset(pa, 1, SUPERPGSIZE);
+  r = (struct run *)pa;
+
+  acquire(&kmem.lock);
+  r->next = kmem.sfreelist;
+  kmem.sfreelist = r;
+  release(&kmem.lock);
+}
+
+// Выделяет большую страницу.
+void *
+superalloc(void)
+{
+  struct run *r;
+
+  acquire(&kmem.lock);
+  r = kmem.sfreelist;
+  if (r)
+    kmem.sfreelist = r->next;
+  release(&kmem.lock);
+
+  if (r)
+    memset((char *)r, 5, SUPERPGSIZE);
   return (void *)r;
 }
