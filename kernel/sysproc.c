@@ -36,6 +36,16 @@ sys_wait(void)
   return kwait(p);
 }
 
+// Возвращает размер страницы для адреса va.
+uint64
+sys_pgsize(void)
+{
+  uint64 va;
+
+  argaddr(0, &va);
+  return uvmpagesize(myproc()->pagetable, va);
+}
+
 uint64
 sys_sbrk(void)
 {

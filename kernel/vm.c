@@ -83,6 +83,8 @@ kvminithart()
   sfence_vma();
 }
 
+static pte_t *walklevel(pagetable_t, uint64, int, int, int *);
+
 // Return the address of the PTE in page table pagetable
 // that corresponds to virtual address va.  If alloc!=0,
 // create any required page-table pages.
@@ -98,21 +100,36 @@ kvminithart()
 pte_t *
 walk(pagetable_t pagetable, uint64 va, int alloc)
 {
+  return walklevel(pagetable, va, alloc, 0, 0);
+}
+
+// Идём по таблице страниц до листа или до нужного уровня.
+static pte_t *
+walklevel(pagetable_t pagetable, uint64 va, int alloc, int target, int *found)
+{
+  pte_t *pte;
+  int level;
+
   if (va >= MAXVA)
     panic("walk");
 
-  for (int level = 2; level > 0; level--) {
-    pte_t *pte = &pagetable[PX(level, va)];
+  for (level = 2; level > target; level--) {
+    pte = &pagetable[PX(level, va)];
     if (*pte & PTE_V) {
+      // Листовой PTE большой страницы.
+      if (*pte & (PTE_R | PTE_W | PTE_X))
+        break;
       pagetable = (pagetable_t)PTE2PA(*pte);
     } else {
-      if (!alloc || (pagetable = (pde_t *)kalloc()) == 0)
+      if (!alloc || (pagetable = (pagetable_t)kalloc()) == 0)
         return 0;
       memset(pagetable, 0, PGSIZE);
       *pte = PA2PTE(pagetable) | PTE_V;
     }
   }
-  return &pagetable[PX(0, va)];
+  if (found)
+    *found = level;
+  return &pagetable[PX(level, va)];
 }
 
 // Look up a virtual address, return the physical address,
@@ -123,19 +140,36 @@ walkaddr(pagetable_t pagetable, uint64 va)
 {
   pte_t *pte;
   uint64 pa;
+  int level;
 
   if (va >= MAXVA)
     return 0;
 
-  pte = walk(pagetable, va, 0);
-  if (pte == 0)
+  pte = walklevel(pagetable, va, 0, 0, &level);
+  if (pte == 0 || (*pte & (PTE_V | PTE_U)) != (PTE_V | PTE_U))
     return 0;
-  if ((*pte & PTE_V) == 0)
-    return 0;
-  if ((*pte & PTE_U) == 0)
-    return 0;
+
   pa = PTE2PA(*pte);
+  // Смещение внутри большой страницы.
+  if (level == 1)
+    pa += PGROUNDDOWN(va) % SUPERPGSIZE;
   return pa;
+}
+
+// Возвращает размер страницы для адреса va.
+int
+uvmpagesize(pagetable_t pagetable, uint64 va)
+{
+  pte_t *pte;
+  int level;
+
+  if (va >= MAXVA)
+    return 0;
+
+  pte = walklevel(pagetable, va, 0, 0, &level);
+  if (pte == 0 || (*pte & (PTE_V | PTE_U)) != (PTE_V | PTE_U))
+    return 0;
+  return 1L << PXSHIFT(level);
 }
 
 // Create PTEs for virtual addresses starting at va that refer to
@@ -174,6 +208,36 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
   return 0;
 }
 
+// Отображает одну большую страницу.
+static int
+mapsuperpage(pagetable_t pagetable, uint64 va, uint64 pa, int perm)
+{
+  pte_t *pte;
+  pagetable_t child;
+  int level, i;
+
+  if (va % SUPERPGSIZE || pa % SUPERPGSIZE)
+    panic("mapsuperpage: not aligned");
+
+  pte = walklevel(pagetable, va, 1, 1, &level);
+  if (pte == 0 || level != 1)
+    return -1;
+
+  if (*pte & PTE_V) {
+    if (*pte & (PTE_R | PTE_W | PTE_X))
+      return -1;
+    // Убираем пустую таблицу уровня 0.
+    child = (pagetable_t)PTE2PA(*pte);
+    for (i = 0; i < SUPERPGSIZE / PGSIZE; i++)
+      if (child[i] & PTE_V)
+        return -1;
+    kfree(child);
+  }
+
+  *pte = PA2PTE(pa) | perm | PTE_V;
+  return 0;
+}
+
 // create an empty user page table.
 // returns 0 if out of memory.
 pagetable_t
@@ -193,20 +257,29 @@ uvmcreate()
 void
 uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 {
-  uint64 a;
+  uint64 a, size, end = va + npages * PGSIZE;
   pte_t *pte;
+  int level;
 
   if ((va % PGSIZE) != 0)
     panic("uvmunmap: not aligned");
 
-  for (a = va; a < va + npages * PGSIZE; a += PGSIZE) {
-    if ((pte = walk(pagetable, a, 0)) == 0) // leaf page table entry allocated?
+  for (a = va; a < end; a += size) {
+    size = PGSIZE;
+    pte = walklevel(pagetable, a, 0, 0, &level);
+    if (pte == 0 || (*pte & PTE_V) == 0)
       continue;
-    if ((*pte & PTE_V) == 0) // has physical page been allocated?
-      continue;
+    if (level != 0) {
+      size = SUPERPGSIZE;
+      if (level != 1 || a % size || end - a < size)
+        panic("uvmunmap: partial superpage");
+    }
     if (do_free) {
-      uint64 pa = PTE2PA(*pte);
-      kfree((void *)pa);
+      // Большую страницу возвращаем в отдельный список.
+      if (level == 1)
+        superfree((void *)PTE2PA(*pte));
+      else
+        kfree((void *)PTE2PA(*pte));
     }
     *pte = 0;
   }
@@ -218,21 +291,34 @@ uint64
 uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
 {
   char *mem;
-  uint64 a;
+  uint64 a, size;
+  int perm = PTE_R | PTE_U | xperm;
 
   if (newsz < oldsz)
     return oldsz;
 
   oldsz = PGROUNDUP(oldsz);
-  for (a = oldsz; a < newsz; a += PGSIZE) {
+  for (a = oldsz; a < newsz; a += size) {
+    size = PGSIZE;
+    // Пробуем большую страницу на выровненном диапазоне.
+    if (a % SUPERPGSIZE == 0 && newsz - a >= SUPERPGSIZE) {
+      mem = superalloc();
+      if (mem) {
+        memset(mem, 0, SUPERPGSIZE);
+        if (mapsuperpage(pagetable, a, (uint64)mem, perm) == 0) {
+          size = SUPERPGSIZE;
+          continue;
+        }
+        superfree(mem);
+      }
+    }
     mem = kalloc();
     if (mem == 0) {
       uvmdealloc(pagetable, a, oldsz);
       return 0;
     }
     memset(mem, 0, PGSIZE);
-    if (mappages(pagetable, a, PGSIZE, (uint64)mem, PTE_R | PTE_U | xperm) !=
-        0) {
+    if (mappages(pagetable, a, PGSIZE, (uint64)mem, perm) != 0) {
       kfree(mem);
       uvmdealloc(pagetable, a, oldsz);
       return 0;
@@ -241,22 +327,53 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
   return newsz;
 }
 
-// Deallocate user pages to bring the process size from oldsz to
-// newsz.  oldsz and newsz need not be page-aligned, nor does newsz
-// need to be less than oldsz.  oldsz can be larger than the actual
-// process size.  Returns the new process size.
-uint64
+// Делит большую страницу, оставляя первые keep байт.
+static int
+shrinksuperpage(pte_t *pte, uint64 keep)
+{
+  pagetable_t child = uvmcreate();
+  char *pa = (char *)PTE2PA(*pte);
+  uint flags = PTE_FLAGS(*pte);
+  char *mem;
+  int i;
+
+  if (child == 0)
+    return -1;
+  for (i = 0; i < keep / PGSIZE; i++) {
+    mem = kalloc();
+    if (mem == 0) {
+      while (i > 0)
+        kfree((void *)PTE2PA(child[--i]));
+      kfree(child);
+      return -1;
+    }
+    memmove(mem, pa + i * PGSIZE, PGSIZE);
+    child[i] = PA2PTE(mem) | flags;
+  }
+  *pte = PA2PTE(child) | PTE_V;
+  superfree(pa);
+  return 0;
+}
+
+// Уменьшает память процесса с oldsz до newsz.
+// Возвращает 0 при успехе и -1 при ошибке.
+int
 uvmdealloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz)
 {
-  if (newsz >= oldsz)
-    return oldsz;
+  uint64 oldend = PGROUNDUP(oldsz), newend = PGROUNDUP(newsz);
+  pte_t *pte;
+  int level;
 
-  if (PGROUNDUP(newsz) < PGROUNDUP(oldsz)) {
-    int npages = (PGROUNDUP(oldsz) - PGROUNDUP(newsz)) / PGSIZE;
-    uvmunmap(pagetable, PGROUNDUP(newsz), npages, 1);
+  if (newend >= oldend)
+    return 0;
+  // Если конец попал внутрь большой страницы, сначала делим её.
+  if (newend % SUPERPGSIZE) {
+    pte = walklevel(pagetable, newend, 0, 0, &level);
+    if (pte && level == 1 && shrinksuperpage(pte, newend % SUPERPGSIZE) < 0)
+      return -1;
   }
-
-  return newsz;
+  uvmunmap(pagetable, newend, (oldend - newend) / PGSIZE, 1);
+  return 0;
 }
 
 // Recursively free page-table pages.
@@ -299,17 +416,32 @@ int
 uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 {
   pte_t *pte;
-  uint64 pa, i;
+  uint64 pa, i, size, offset;
   uint flags;
   char *mem;
+  int level;
 
-  for (i = 0; i < sz; i += PGSIZE) {
-    if ((pte = walk(old, i, 0)) == 0)
-      continue; // page table entry hasn't been allocated
-    if ((*pte & PTE_V) == 0)
-      continue; // physical page hasn't been allocated
+  for (i = 0; i < sz; i += size) {
+    size = PGSIZE;
+    pte = walklevel(old, i, 0, 0, &level);
+    if (pte == 0 || (*pte & PTE_V) == 0)
+      continue;
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
+    if (level == 1) {
+      offset = i % SUPERPGSIZE;
+      // Копируем большую страницу целиком, если есть свободная.
+      if (offset == 0 && (mem = superalloc()) != 0) {
+        memmove(mem, (char *)pa, SUPERPGSIZE);
+        if (mapsuperpage(new, i, (uint64)mem, flags) != 0) {
+          superfree(mem);
+          goto err;
+        }
+        size = SUPERPGSIZE;
+        continue;
+      }
+      pa += offset;
+    }
     if ((mem = kalloc()) == 0)
       goto err;
     memmove(mem, (char *)pa, PGSIZE);
