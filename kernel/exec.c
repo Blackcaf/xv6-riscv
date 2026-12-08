@@ -12,8 +12,8 @@
 
 static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
 
-#define SHEBANG_MAXLINE MAXPATH
-#define ASLR_LOAD_SLOTS 1024
+#define SHEBANG_MAXLINE  MAXPATH
+#define ASLR_LOAD_SLOTS  1024
 #define ASLR_STACK_SLOTS 256
 
 // One page stores two alternating argv arrays and all strings created while
@@ -79,8 +79,7 @@ flags2perm(int flags)
 }
 
 static int
-readsect(struct inode *ip, struct elfhdr *elf, uint index,
-         struct secthdr *sh)
+readsect(struct inode *ip, struct elfhdr *elf, uint index, struct secthdr *sh)
 {
   uint64 off = elf->shoff + (uint64)index * sizeof(*sh);
 
@@ -95,8 +94,8 @@ readsect(struct inode *ip, struct elfhdr *elf, uint index,
 // PC-relative code relocations need no fixup because the whole image moves
 // by one bias. Only relocations into allocated sections are considered.
 static int
-relocate(pagetable_t pagetable, uint64 sz, struct inode *ip,
-         struct elfhdr *elf, uint64 bias)
+relocate(pagetable_t pagetable, uint64 sz, struct inode *ip, struct elfhdr *elf,
+         uint64 bias)
 {
   struct secthdr rela_sh, target_sh, symtab_sh;
   struct rela rela;
@@ -140,8 +139,7 @@ relocate(pagetable_t pagetable, uint64 sz, struct inode *ip,
       uint32 value32;
       int width;
 
-      if (readi(ip, 0, (uint64)&rela, rela_off, sizeof(rela)) !=
-          sizeof(rela))
+      if (readi(ip, 0, (uint64)&rela, rela_off, sizeof(rela)) != sizeof(rela))
         return -1;
       symidx = rela.info >> 32;
       rtype = (uint32)rela.info;
@@ -318,8 +316,8 @@ again:
   if (stackbase + USERSTACK * PGSIZE >= TRAPFRAME)
     goto bad;
   uint64 sz1;
-  if ((sz1 = uvmalloc(pagetable, guard,
-                      stackbase + USERSTACK * PGSIZE, PTE_W)) == 0)
+  if ((sz1 = uvmalloc(pagetable, guard, stackbase + USERSTACK * PGSIZE,
+                      PTE_W)) == 0)
     goto bad;
   sz = sz1;
   uvmclear(pagetable, guard);
@@ -363,8 +361,9 @@ again:
   p->pagetable = pagetable;
   p->sz = sz;
   p->heap_base = sz;
-  p->trapframe->epc = elf.entry + load_bias; // initial program counter = ulib.c:start()
-  p->trapframe->sp = sp;         // initial stack pointer
+  p->trapframe->epc =
+    elf.entry + load_bias; // initial program counter = ulib.c:start()
+  p->trapframe->sp = sp;   // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);
 
   if (sb)

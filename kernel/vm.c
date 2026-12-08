@@ -381,8 +381,8 @@ copyout(pagetable_t pagetable, uint64 psz, uint64 minva, uint64 dstva,
 // Copy len bytes to dst from virtual address srcva in a given page table.
 // Return 0 on success, -1 on error.
 int
-copyin(pagetable_t pagetable, uint64 psz, uint64 minva, char *dst,
-       uint64 srcva, uint64 len)
+copyin(pagetable_t pagetable, uint64 psz, uint64 minva, char *dst, uint64 srcva,
+       uint64 len)
 {
   uint64 n, va0, pa0;
 

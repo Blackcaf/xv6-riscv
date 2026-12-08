@@ -393,8 +393,7 @@ kwait(uint64 addr)
           pid = pp->pid;
           if (addr != 0 &&
               copyout(p->pagetable, p->sz, p->heap_base, addr,
-                      (char *)&pp->xstate,
-                      sizeof(pp->xstate)) < 0) {
+                      (char *)&pp->xstate, sizeof(pp->xstate)) < 0) {
             release(&pp->lock);
             release(&wait_lock);
             return -1;

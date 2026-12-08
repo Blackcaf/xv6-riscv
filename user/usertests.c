@@ -3175,8 +3175,7 @@ aslrtest(char *s)
     }
   }
   if (!stack_distinct || !text_distinct || !data_distinct) {
-    printf("%s: stack, code, or data address did not change across execs\n",
-           s);
+    printf("%s: stack, code, or data address did not change across execs\n", s);
     exit(1);
   }
 }

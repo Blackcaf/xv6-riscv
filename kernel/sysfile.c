@@ -520,8 +520,7 @@ sys_pipe(void)
   if (copyout(p->pagetable, p->sz, p->heap_base, fdarray, (char *)&fd0,
               sizeof(fd0)) < 0 ||
       copyout(p->pagetable, p->sz, p->heap_base, fdarray + sizeof(fd0),
-              (char *)&fd1,
-              sizeof(fd1)) < 0) {
+              (char *)&fd1, sizeof(fd1)) < 0) {
     p->ofile[fd0] = 0;
     p->ofile[fd1] = 0;
     fileclose(rf);
