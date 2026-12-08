@@ -108,6 +108,8 @@ ULIB = $U/ulib.o $U/usys.o $U/printf.o $U/umalloc.o
 
 _%: %.o $(ULIB) $U/user.ld
 	$(LD) $(USERLDFLAGS) -T $U/user.ld -o $@ $< $(ULIB)
+	# PC-relative text fixups need no runtime adjustment; retain data relocations only.
+	$(OBJCOPY) --remove-section=.rela.text --remove-section=.rela.text.* $@
 	$(OBJDUMP) -S $@ > $*.asm
 	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $*.sym
 
@@ -121,6 +123,8 @@ $U/_forktest: $U/forktest.o $(ULIB)
 	# forktest has less library code linked in - needs to be small
 	# in order to be able to max out the proc table.
 	$(LD) $(USERLDFLAGS) -N -e main -Ttext 0 -o $U/_forktest $U/forktest.o $U/ulib.o $U/usys.o
+	# Keep only relocations that the runtime loader applies.
+	$(OBJCOPY) --remove-section=.rela.text --remove-section=.rela.text.* $U/_forktest
 	$(OBJDUMP) -S $U/_forktest > $U/forktest.asm
 
 $U/dumptests.o: $U/dumptests.S $U/dumptests.c $K/syscall.h
