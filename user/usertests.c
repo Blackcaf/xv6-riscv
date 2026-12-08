@@ -3104,6 +3104,83 @@ unlinkcwd(char *s)
   }
 }
 
+// Used by aslrtest to compare stack and code addresses across fresh execs.
+static void
+aslr_probe(void)
+{
+}
+
+static volatile int aslr_global = 0x41534c52;
+
+struct aslr_sample {
+  uint64 stack;
+  uint64 text;
+  uint64 data;
+};
+
+static void
+aslrtest(char *s)
+{
+  struct aslr_sample first;
+  int stack_distinct = 0, text_distinct = 0, data_distinct = 0;
+
+  for (int i = 0; i < 12; i++) {
+    int fds[2], status, pid;
+    char fdarg[2];
+    struct aslr_sample got;
+
+    if (pipe(fds) < 0 || fds[1] > 9) {
+      printf("%s: pipe failed or fd out of range\n", s);
+      exit(1);
+    }
+    pid = fork();
+    if (pid < 0) {
+      printf("%s: fork failed\n", s);
+      exit(1);
+    }
+    if (pid == 0) {
+      close(fds[0]);
+      fdarg[0] = '0' + fds[1];
+      fdarg[1] = '\0';
+      char *argv[] = {"usertests", "aslr-child", fdarg, 0};
+      exec("usertests", argv);
+      exit(1);
+    }
+    close(fds[1]);
+    if (read(fds[0], &got, sizeof(got)) != sizeof(got)) {
+      printf("%s: child did not return address sample\n", s);
+      close(fds[0]);
+      wait(&status);
+      exit(1);
+    }
+    close(fds[0]);
+    if (wait(&status) != pid || status != 0) {
+      printf("%s: exec child failed\n", s);
+      exit(1);
+    }
+    if (i == 0) {
+      first = got;
+    } else {
+      if (got.text != first.text) {
+        text_distinct = 1;
+      }
+      if (got.data != first.data)
+        data_distinct = 1;
+      if (got.stack != first.stack)
+        stack_distinct = 1;
+      if ((got.text - got.data) != (first.text - first.data)) {
+        printf("%s: code and data relocation offsets differ\n", s);
+        exit(1);
+      }
+    }
+  }
+  if (!stack_distinct || !text_distinct || !data_distinct) {
+    printf("%s: stack, code, or data address did not change across execs\n",
+           s);
+    exit(1);
+  }
+}
+
 struct test {
   void (*f)(char *);
   char *s;
@@ -3126,6 +3203,7 @@ struct test {
   {createtest, "createtest"},
   {dirtest, "dirtest"},
   {exectest, "exectest"},
+  {aslrtest, "aslr"},
   {shebangtest, "shebangtest"},
   {pipe1, "pipe1"},
   {killstatus, "killstatus"},
@@ -3660,6 +3738,18 @@ main(int argc, char *argv[])
   int continuous = 0;
   int quick = 0;
   char *justone = 0;
+
+  // Internal helper for aslrtest: report this fresh exec's code address.
+  if (argc == 3 && strcmp(argv[1], "aslr-child") == 0) {
+    struct aslr_sample sample;
+    sample.stack = (uint64)&sample;
+    sample.text = (uint64)aslr_probe;
+    if (aslr_global != 0x41534c52)
+      exit(1);
+    sample.data = (uint64)&aslr_global;
+    int fd = atoi(argv[2]);
+    exit(write(fd, &sample, sizeof(sample)) == sizeof(sample) ? 0 : 1);
+  }
 
   if (argc == 2 && strcmp(argv[1], "-q") == 0) {
     quick = 1;

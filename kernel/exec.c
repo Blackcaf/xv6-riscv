@@ -4,12 +4,17 @@
 #include "riscv.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
 #include "defs.h"
 #include "elf.h"
 
 static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
 
 #define SHEBANG_MAXLINE MAXPATH
+#define ASLR_LOAD_SLOTS 1024
+#define ASLR_STACK_SLOTS 256
 
 // One page stores two alternating argv arrays and all strings created while
 // resolving a chain of script interpreters.
@@ -73,6 +78,110 @@ flags2perm(int flags)
   return perm;
 }
 
+static int
+readsect(struct inode *ip, struct elfhdr *elf, uint index,
+         struct secthdr *sh)
+{
+  uint64 off = elf->shoff + (uint64)index * sizeof(*sh);
+
+  if (elf->shentsize != sizeof(*sh) || index >= elf->shnum ||
+      off < elf->shoff || off + sizeof(*sh) < off ||
+      off + sizeof(*sh) > ip->size)
+    return -1;
+  return readi(ip, 0, (uint64)sh, off, sizeof(*sh)) == sizeof(*sh) ? 0 : -1;
+}
+
+// Apply address-sized absolute relocations retained by --emit-relocs.
+// PC-relative code relocations need no fixup because the whole image moves
+// by one bias. Only relocations into allocated sections are considered.
+static int
+relocate(pagetable_t pagetable, uint64 sz, struct inode *ip,
+         struct elfhdr *elf, uint64 bias)
+{
+  struct secthdr rela_sh, target_sh, symtab_sh;
+  struct rela rela;
+  struct elf_sym sym;
+  uint i, j;
+
+  if (bias == 0)
+    return 0;
+  if (elf->shnum == 0 || elf->shentsize != sizeof(struct secthdr) ||
+      elf->shoff + (uint64)elf->shnum * sizeof(struct secthdr) < elf->shoff ||
+      elf->shoff + (uint64)elf->shnum * sizeof(struct secthdr) > ip->size)
+    return -1;
+
+  for (i = 0; i < elf->shnum; i++) {
+    if (readsect(ip, elf, i, &rela_sh) < 0)
+      return -1;
+    if (rela_sh.type != ELF_SHT_RELA)
+      continue;
+    if (rela_sh.info >= elf->shnum || rela_sh.link >= elf->shnum ||
+        rela_sh.entsize != sizeof(struct rela) ||
+        rela_sh.size % sizeof(struct rela) != 0 ||
+        rela_sh.off + rela_sh.size < rela_sh.off ||
+        rela_sh.off + rela_sh.size > ip->size)
+      return -1;
+    if (readsect(ip, elf, rela_sh.info, &target_sh) < 0 ||
+        readsect(ip, elf, rela_sh.link, &symtab_sh) < 0)
+      return -1;
+    if ((target_sh.flags & ELF_SHF_ALLOC) == 0)
+      continue;
+    if (symtab_sh.type != ELF_SHT_SYMTAB ||
+        symtab_sh.entsize != sizeof(struct elf_sym) ||
+        symtab_sh.size % sizeof(struct elf_sym) != 0 ||
+        symtab_sh.off + symtab_sh.size < symtab_sh.off ||
+        symtab_sh.off + symtab_sh.size > ip->size)
+      return -1;
+
+    for (j = 0; j < rela_sh.size / sizeof(struct rela); j++) {
+      uint64 rela_off = rela_sh.off + (uint64)j * sizeof(struct rela);
+      uint symidx, rtype;
+      uint64 symoff, where, pa, value;
+      uint32 value32;
+      int width;
+
+      if (readi(ip, 0, (uint64)&rela, rela_off, sizeof(rela)) !=
+          sizeof(rela))
+        return -1;
+      symidx = rela.info >> 32;
+      rtype = (uint32)rela.info;
+      if (rtype != ELF_RISCV_32 && rtype != ELF_RISCV_64)
+        continue;
+      width = rtype == ELF_RISCV_64 ? sizeof(uint64) : sizeof(uint32);
+      if (symidx >= symtab_sh.size / sizeof(struct elf_sym))
+        return -1;
+      symoff = symtab_sh.off + (uint64)symidx * sizeof(struct elf_sym);
+      if (readi(ip, 0, (uint64)&sym, symoff, sizeof(sym)) != sizeof(sym))
+        return -1;
+      if (sym.shndx == ELF_SHN_UNDEF || sym.shndx == ELF_SHN_ABS)
+        continue;
+      if (sym.shndx >= elf->shnum || rela.offset < target_sh.addr ||
+          rela.offset + width < rela.offset ||
+          target_sh.addr + target_sh.size < target_sh.addr ||
+          rela.offset + width > target_sh.addr + target_sh.size)
+        return -1;
+      where = rela.offset + bias;
+      if (where < rela.offset || where + width < where || where + width > sz ||
+          where % PGSIZE + width > PGSIZE)
+        return -1;
+      pa = walkaddr(pagetable, PGROUNDDOWN(where));
+      if (pa == 0)
+        return -1;
+      pa += where % PGSIZE;
+      if (width == sizeof(uint64)) {
+        memmove(&value, (void *)pa, sizeof(value));
+        value += bias;
+        memmove((void *)pa, &value, sizeof(value));
+      } else {
+        memmove(&value32, (void *)pa, sizeof(value32));
+        value32 += bias;
+        memmove((void *)pa, &value32, sizeof(value32));
+      }
+    }
+  }
+  return 0;
+}
+
 //
 // the implementation of the exec() system call
 //
@@ -91,6 +200,7 @@ kexec(char *path, char **argv)
   char line[SHEBANG_MAXLINE];
   int depth = 0, sbused = 0;
   int n;
+  uint64 load_bias = 0, aslr_seed;
 
 again:
   begin_op();
@@ -157,6 +267,11 @@ again:
   if (elf.magic != ELF_MAGIC)
     goto bad;
 
+  // The ELF files are linked as fixed-address executables, but the build
+  // retains static relocations so defined absolute pointers can be rebased.
+  aslr_seed = r_time() ^ ((uint64)p->pid * 0x9e3779b97f4a7c15ULL);
+  load_bias = (aslr_seed & (ASLR_LOAD_SLOTS - 1)) * PGSIZE;
+
   if ((pagetable = proc_pagetable(p)) == 0)
     goto bad;
 
@@ -168,18 +283,24 @@ again:
       continue;
     if (ph.memsz < ph.filesz)
       goto bad;
-    if (ph.vaddr + ph.memsz < ph.vaddr)
+    if (ph.vaddr + ph.memsz < ph.vaddr ||
+        ph.vaddr + load_bias + ph.memsz < ph.vaddr + load_bias ||
+        ph.vaddr + load_bias + ph.memsz >= TRAPFRAME ||
+        ph.vaddr + load_bias < sz)
       goto bad;
     if (ph.vaddr % PGSIZE != 0)
       goto bad;
     uint64 sz1;
-    if ((sz1 = uvmalloc(pagetable, sz, ph.vaddr + ph.memsz,
+    if ((sz1 = uvmalloc(pagetable, ph.vaddr + load_bias,
+                        ph.vaddr + load_bias + ph.memsz,
                         flags2perm(ph.flags))) == 0)
       goto bad;
     sz = sz1;
-    if (loadseg(pagetable, ph.vaddr, ip, ph.off, ph.filesz) < 0)
+    if (loadseg(pagetable, ph.vaddr + load_bias, ip, ph.off, ph.filesz) < 0)
       goto bad;
   }
+  if (relocate(pagetable, sz, ip, &elf, load_bias) < 0)
+    goto bad;
   iunlockput(ip);
   end_op();
   ip = 0;
@@ -187,18 +308,22 @@ again:
   p = myproc();
   uint64 oldsz = p->sz;
 
-  // Allocate some pages at the next page boundary.
-  // Make the first inaccessible as a stack guard.
-  // Use the rest as the user stack.
+  // Randomize the stack position while keeping the executable at its
+  // linked address. These xv6 ELF files contain absolute pointers and are
+  // not relocatable. Leave the randomized gap unmapped.
   sz = PGROUNDUP(sz);
+  uint64 stackgap = ((aslr_seed >> 10) & (ASLR_STACK_SLOTS - 1)) * PGSIZE;
+  stackbase = sz + stackgap + PGSIZE;
+  uint64 guard = stackbase - PGSIZE;
+  if (stackbase + USERSTACK * PGSIZE >= TRAPFRAME)
+    goto bad;
   uint64 sz1;
-  if ((sz1 = uvmalloc(pagetable, sz, sz + (USERSTACK + 1) * PGSIZE, PTE_W)) ==
-      0)
+  if ((sz1 = uvmalloc(pagetable, guard,
+                      stackbase + USERSTACK * PGSIZE, PTE_W)) == 0)
     goto bad;
   sz = sz1;
-  uvmclear(pagetable, sz - (USERSTACK + 1) * PGSIZE);
+  uvmclear(pagetable, guard);
   sp = sz;
-  stackbase = sp - USERSTACK * PGSIZE;
 
   // Copy argument strings into new stack, remember their
   // addresses in ustack[].
@@ -207,7 +332,7 @@ again:
     sp -= sp % 16; // riscv sp must be 16-byte aligned
     if (sp < stackbase)
       goto bad;
-    if (copyout(pagetable, sz, sp, argv[argc], strlen(argv[argc]) + 1) < 0)
+    if (copyout(pagetable, sz, 0, sp, argv[argc], strlen(argv[argc]) + 1) < 0)
       goto bad;
     ustack[argc] = sp;
   }
@@ -218,8 +343,8 @@ again:
   sp -= sp % 16;
   if (sp < stackbase)
     goto bad;
-  if (copyout(pagetable, sz, sp, (char *)ustack, (argc + 1) * sizeof(uint64)) <
-      0)
+  if (copyout(pagetable, sz, 0, sp, (char *)ustack,
+              (argc + 1) * sizeof(uint64)) < 0)
     goto bad;
 
   // a0 and a1 contain arguments to user main(argc, argv)
@@ -237,7 +362,8 @@ again:
   oldpagetable = p->pagetable;
   p->pagetable = pagetable;
   p->sz = sz;
-  p->trapframe->epc = elf.entry; // initial program counter = ulib.c:start()
+  p->heap_base = sz;
+  p->trapframe->epc = elf.entry + load_bias; // initial program counter = ulib.c:start()
   p->trapframe->sp = sp;         // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);
 

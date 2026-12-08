@@ -163,6 +163,7 @@ freeproc(struct proc *p)
     proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
   p->sz = 0;
+  p->heap_base = 0;
   p->pid = 0;
   p->name[0] = 0;
   p->chan = 0;
@@ -275,6 +276,7 @@ kfork(void)
     return -1;
   }
   np->sz = p->sz;
+  np->heap_base = p->heap_base;
   np->shebang_depth = p->shebang_depth;
 
   // copy saved user registers.
@@ -390,7 +392,8 @@ kwait(uint64 addr)
           // Found one.
           pid = pp->pid;
           if (addr != 0 &&
-              copyout(p->pagetable, p->sz, addr, (char *)&pp->xstate,
+              copyout(p->pagetable, p->sz, p->heap_base, addr,
+                      (char *)&pp->xstate,
                       sizeof(pp->xstate)) < 0) {
             release(&pp->lock);
             release(&wait_lock);
@@ -648,7 +651,7 @@ either_copyout(int user_dst, uint64 dst, void *src, uint64 len)
 {
   struct proc *p = myproc();
   if (user_dst) {
-    return copyout(p->pagetable, p->sz, dst, src, len);
+    return copyout(p->pagetable, p->sz, p->heap_base, dst, src, len);
   } else {
     memmove((char *)dst, src, len);
     return 0;
@@ -663,7 +666,7 @@ either_copyin(void *dst, int user_src, uint64 src, uint64 len)
 {
   struct proc *p = myproc();
   if (user_src) {
-    return copyin(p->pagetable, p->sz, dst, src, len);
+    return copyin(p->pagetable, p->sz, p->heap_base, dst, src, len);
   } else {
     memmove(dst, (char *)src, len);
     return 0;
