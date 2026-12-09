@@ -3104,6 +3104,9 @@ unlinkcwd(char *s)
   }
 }
 
+#define ASLR_SAMPLES 12
+#define ASLR_CHAIN   8
+
 // Used by aslrtest to compare stack and code addresses across fresh execs.
 static void
 aslr_probe(void)
@@ -3116,18 +3119,105 @@ struct aslr_sample {
   uint64 stack;
   uint64 text;
   uint64 data;
+  uint64 heap;
 };
+
+static int
+aslr_readsample(int fd, struct aslr_sample *sample)
+{
+  char *p = (char *)sample;
+  int n = sizeof(*sample);
+
+  while (n > 0) {
+    int got = read(fd, p, n);
+    if (got <= 0)
+      return -1;
+    p += got;
+    n -= got;
+  }
+  return 0;
+}
+
+// Report this image's layout, then optionally re-exec the same process and
+// report again. This exercises the per-exec seed rather than just the per-pid
+// seed used by the forked samples.
+static void
+aslr_report(int fd, int remaining)
+{
+  struct aslr_sample sample;
+
+  sample.stack = (uint64)&sample;
+  sample.text = (uint64)aslr_probe;
+  if (aslr_global != 0x41534c52)
+    exit(1);
+  sample.data = (uint64)&aslr_global;
+  // The heap begins at the randomized top of the stack, so this must move
+  // together with the stack.
+  sample.heap = (uint64)sbrk(0);
+  if (write(fd, &sample, sizeof(sample)) != sizeof(sample))
+    exit(1);
+
+  if (remaining > 0) {
+    char fdarg[2], nextarg[2];
+    fdarg[0] = '0' + fd;
+    fdarg[1] = '\0';
+    nextarg[0] = '0' + (remaining - 1);
+    nextarg[1] = '\0';
+    char *argv[] = {"usertests", "aslr-chain", fdarg, nextarg, 0};
+    exec("/usertests", argv);
+    exit(1);
+  }
+}
+
+static void
+aslr_check(char *s, struct aslr_sample *samples, int n)
+{
+  int stack_distinct = 0, text_distinct = 0, data_distinct = 0;
+  int heap_distinct = 0, layout_distinct = 0;
+
+  for (int i = 0; i < n; i++) {
+    if (samples[i].text == 0 || samples[i].data <= samples[i].text ||
+        samples[i].stack <= samples[i].data ||
+        samples[i].heap <= samples[i].stack ||
+        samples[i].text % PGSIZE != samples[0].text % PGSIZE) {
+      printf("%s: invalid randomized layout at sample %d\n", s, i);
+      exit(1);
+    }
+    // The whole image moves by one page-aligned bias, so the distance
+    // between code and data must not change.
+    if (samples[i].data - samples[i].text !=
+        samples[0].data - samples[0].text) {
+      printf("%s: code and data relocation offsets differ\n", s);
+      exit(1);
+    }
+    if (samples[i].text != samples[0].text)
+      text_distinct = 1;
+    if (samples[i].data != samples[0].data)
+      data_distinct = 1;
+    if (samples[i].stack != samples[0].stack)
+      stack_distinct = 1;
+    if (samples[i].heap != samples[0].heap)
+      heap_distinct = 1;
+    if (samples[i].stack - samples[i].text !=
+        samples[0].stack - samples[0].text)
+      layout_distinct = 1;
+  }
+  if (!stack_distinct || !text_distinct || !data_distinct || !heap_distinct ||
+      !layout_distinct) {
+    printf("%s: stack, code, data, or heap address did not change\n", s);
+    exit(1);
+  }
+}
 
 static void
 aslrtest(char *s)
 {
-  struct aslr_sample first;
-  int stack_distinct = 0, text_distinct = 0, data_distinct = 0;
+  struct aslr_sample samples[ASLR_SAMPLES];
+  int fds[2], status, pid;
 
-  for (int i = 0; i < 12; i++) {
-    int fds[2], status, pid;
+  // Different processes: code, data, and the stack must all move.
+  for (int i = 0; i < ASLR_SAMPLES; i++) {
     char fdarg[2];
-    struct aslr_sample got;
 
     if (pipe(fds) < 0 || fds[1] > 9) {
       printf("%s: pipe failed or fd out of range\n", s);
@@ -3143,11 +3233,11 @@ aslrtest(char *s)
       fdarg[0] = '0' + fds[1];
       fdarg[1] = '\0';
       char *argv[] = {"usertests", "aslr-child", fdarg, 0};
-      exec("usertests", argv);
+      exec("/usertests", argv);
       exit(1);
     }
     close(fds[1]);
-    if (read(fds[0], &got, sizeof(got)) != sizeof(got)) {
+    if (aslr_readsample(fds[0], &samples[i]) < 0) {
       printf("%s: child did not return address sample\n", s);
       close(fds[0]);
       wait(&status);
@@ -3158,26 +3248,46 @@ aslrtest(char *s)
       printf("%s: exec child failed\n", s);
       exit(1);
     }
-    if (i == 0) {
-      first = got;
-    } else {
-      if (got.text != first.text) {
-        text_distinct = 1;
-      }
-      if (got.data != first.data)
-        data_distinct = 1;
-      if (got.stack != first.stack)
-        stack_distinct = 1;
-      if ((got.text - got.data) != (first.text - first.data)) {
-        printf("%s: code and data relocation offsets differ\n", s);
-        exit(1);
-      }
-    }
   }
-  if (!stack_distinct || !text_distinct || !data_distinct) {
-    printf("%s: stack, code, or data address did not change across execs\n", s);
+  aslr_check(s, samples, ASLR_SAMPLES);
+
+  // The same process executes itself repeatedly. A seed based only on the
+  // pid or coarse uptime would keep all these layouts identical.
+  if (pipe(fds) < 0 || fds[1] > 9) {
+    printf("%s: pipe failed or fd out of range\n", s);
     exit(1);
   }
+  pid = fork();
+  if (pid < 0) {
+    printf("%s: fork failed\n", s);
+    exit(1);
+  }
+  if (pid == 0) {
+    char fdarg[2], countarg[2];
+    close(fds[0]);
+    fdarg[0] = '0' + fds[1];
+    fdarg[1] = '\0';
+    countarg[0] = '0' + (ASLR_CHAIN - 1);
+    countarg[1] = '\0';
+    char *argv[] = {"usertests", "aslr-chain", fdarg, countarg, 0};
+    exec("/usertests", argv);
+    exit(1);
+  }
+  close(fds[1]);
+  for (int i = 0; i < ASLR_CHAIN; i++) {
+    if (aslr_readsample(fds[0], &samples[i]) < 0) {
+      printf("%s: chain child did not return address sample\n", s);
+      close(fds[0]);
+      wait(&status);
+      exit(1);
+    }
+  }
+  close(fds[0]);
+  if (wait(&status) != pid || status != 0) {
+    printf("%s: chain exec child failed\n", s);
+    exit(1);
+  }
+  aslr_check(s, samples, ASLR_CHAIN);
 }
 
 struct test {
@@ -3738,16 +3848,15 @@ main(int argc, char *argv[])
   int quick = 0;
   char *justone = 0;
 
-  // Internal helper for aslrtest: report this fresh exec's code address.
+  // Internal helpers for aslrtest: report this fresh exec's layout, and
+  // optionally re-exec to report it again.
   if (argc == 3 && strcmp(argv[1], "aslr-child") == 0) {
-    struct aslr_sample sample;
-    sample.stack = (uint64)&sample;
-    sample.text = (uint64)aslr_probe;
-    if (aslr_global != 0x41534c52)
-      exit(1);
-    sample.data = (uint64)&aslr_global;
-    int fd = atoi(argv[2]);
-    exit(write(fd, &sample, sizeof(sample)) == sizeof(sample) ? 0 : 1);
+    aslr_report(atoi(argv[2]), 0);
+    exit(0);
+  }
+  if (argc == 4 && strcmp(argv[1], "aslr-chain") == 0) {
+    aslr_report(atoi(argv[2]), atoi(argv[3]));
+    exit(0);
   }
 
   if (argc == 2 && strcmp(argv[1], "-q") == 0) {

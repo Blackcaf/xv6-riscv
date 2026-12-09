@@ -13,8 +13,24 @@
 static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
 
 #define SHEBANG_MAXLINE  MAXPATH
-#define ASLR_LOAD_SLOTS  1024
-#define ASLR_STACK_SLOTS 256
+#define ASLR_LOAD_SLOTS  1024 // image slots; slot 0 is skipped
+#define ASLR_STACK_SLOTS 256  // extra page gap below the stack guard
+
+// Mix the timer, the pid, and an atomic per-exec counter. The counter makes
+// every exec produce a new layout even when it happens in the same process
+// during the same timer tick; splitmix64 spreads the entropy over all bits.
+static uint64
+aslr_random(uint pid)
+{
+  static uint64 counter;
+  uint64 x;
+
+  x = r_time() ^ ((uint64)pid << 32);
+  x ^= __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
 
 // One page stores two alternating argv arrays and all strings created while
 // resolving a chain of script interpreters.
@@ -88,6 +104,16 @@ readsect(struct inode *ip, struct elfhdr *elf, uint index, struct secthdr *sh)
       off + sizeof(*sh) > ip->size)
     return -1;
   return readi(ip, 0, (uint64)sh, off, sizeof(*sh)) == sizeof(*sh) ? 0 : -1;
+}
+
+// Rebasing is only possible when the ELF has a usable section table.
+// Otherwise fall back to the linked address (the stack can still move).
+static int
+elf_can_rebase(struct inode *ip, struct elfhdr *elf)
+{
+  return elf->shnum != 0 && elf->shentsize == sizeof(struct secthdr) &&
+         elf->shoff <= ip->size &&
+         (uint64)elf->shnum <= (ip->size - elf->shoff) / sizeof(struct secthdr);
 }
 
 // Apply address-sized absolute relocations retained by --emit-relocs.
@@ -198,7 +224,7 @@ kexec(char *path, char **argv)
   char line[SHEBANG_MAXLINE];
   int depth = 0, sbused = 0;
   int n;
-  uint64 load_bias = 0, aslr_seed;
+  uint64 load_bias = 0;
 
 again:
   begin_op();
@@ -267,8 +293,14 @@ again:
 
   // The ELF files are linked as fixed-address executables, but the build
   // retains static relocations so defined absolute pointers can be rebased.
-  aslr_seed = r_time() ^ ((uint64)p->pid * 0x9e3779b97f4a7c15ULL);
-  load_bias = (aslr_seed & (ASLR_LOAD_SLOTS - 1)) * PGSIZE;
+  // Rebased images start at page one so address zero is never mapped, and
+  // the bias stays page-aligned. ELFs without a usable section table cannot
+  // be rebased safely, so they keep their linked address.
+  uint64 seed = aslr_random(p->pid);
+  if (elf_can_rebase(ip, &elf))
+    load_bias = (1 + seed % (ASLR_LOAD_SLOTS - 1)) * PGSIZE;
+  if (elf.entry + load_bias < elf.entry || elf.entry + load_bias >= TRAPFRAME)
+    goto bad;
 
   if ((pagetable = proc_pagetable(p)) == 0)
     goto bad;
@@ -281,7 +313,7 @@ again:
       continue;
     if (ph.memsz < ph.filesz)
       goto bad;
-    if (ph.vaddr + ph.memsz < ph.vaddr ||
+    if (ph.vaddr + ph.memsz < ph.vaddr || ph.vaddr + load_bias < ph.vaddr ||
         ph.vaddr + load_bias + ph.memsz < ph.vaddr + load_bias ||
         ph.vaddr + load_bias + ph.memsz >= TRAPFRAME ||
         ph.vaddr + load_bias < sz)
@@ -306,11 +338,11 @@ again:
   p = myproc();
   uint64 oldsz = p->sz;
 
-  // Randomize the stack position while keeping the executable at its
-  // linked address. These xv6 ELF files contain absolute pointers and are
-  // not relocatable. Leave the randomized gap unmapped.
+  // Randomize the stack independently of the image. The page below the
+  // stack is an inaccessible guard page, and the larger gap between the
+  // image and the guard page stays unmapped.
   sz = PGROUNDUP(sz);
-  uint64 stackgap = ((aslr_seed >> 10) & (ASLR_STACK_SLOTS - 1)) * PGSIZE;
+  uint64 stackgap = ((seed >> 32) % ASLR_STACK_SLOTS) * PGSIZE;
   stackbase = sz + stackgap + PGSIZE;
   uint64 guard = stackbase - PGSIZE;
   if (stackbase + USERSTACK * PGSIZE >= TRAPFRAME)
